@@ -1,0 +1,6 @@
+# QA — ONE CANNONBALL TOO MANY (preview renderer)
+frames rendered: 300 @ 1080x1920 30fps
+mean frame-diff (135x240 meter): 4.08  min-window(0.5s): 0.86  max: 11.99
+windows below 0.8 (frozen-risk): 0/19
+f180 diff (fire accent): [9.236543209876544]
+checks: frame0 hook / hands-on-ball f0,f90 / ball-on-muzzle f150 / fire f180 / bucket f240 — see stills sheet

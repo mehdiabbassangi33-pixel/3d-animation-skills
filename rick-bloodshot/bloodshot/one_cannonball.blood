@@ -1,0 +1,302 @@
+/// One Cannonball Too Many. A captain hauls an oversized cannonball across a
+/// pirate deck, plugs the cannon, and fires on the beat: the ball arcs over
+/// the open gunwale and lands in a bucket in a rowboat below. Portrait
+/// 1080x1920 @30fps, 10 s, BeatGrid 120 BPM (fire = beat 12 = 6.0 s, the
+/// splash contact at 7.933 s). Celadon teaches the lathe + 3-light rig;
+/// Copper Relay teaches the shared beat clock for picture and sound.
+///
+/// Scope of this plate: the 3D world, cannon, ball flight (moving_instance_trs
+/// shutter pairs), camera bells, caption cards and the synthesized score.
+/// The bean-head card puppets, muzzle flash star, smoke and splash droplets
+/// are authored in the preview renderer's shot table (../SHOT_TABLE.md) and
+/// port as flat panel instances + Stage sprites here — see ../README.md.
+namespace bloodshot.one_cannonball
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn p(radius: f32, height: f32) -> bloodshot.Profile3D { bloodshot.Profile3D { radius, height } }
+
+priv const DECK_Y: f32 = 3.0
+priv const BALL_R: f32 = 0.37
+priv const FIRE_MS: u64 = 6000
+priv const LAND_MS: u64 = 7933
+priv const DUR_MS: u64 = 10000
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+priv fn cannon_dir() -> bloodshot.V3 { v(0.5, 0.12, 0.866).unit() }
+priv fn cannon_base() -> bloodshot.V3 { v(1.9, DECK_Y, 0.9) }
+priv fn muzzle() -> bloodshot.V3 { cannon_base().add(cannon_dir().mul(1.72)).add(v(0.0, 1.14, 0.0)) }
+priv fn bucket_top() -> bloodshot.V3 { v(2.6, 1.13, 5.6) }
+
+/// The cannon barrel, lathed around +Y like Celadon's cup (recessed breech,
+/// cascabel end, chase, muzzle flare), then aligned to the cannon axis.
+priv fn cannon_barrel() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.001, 0.0), p(0.20, 0.03), p(0.30, 0.20), p(0.27, 0.85)
+        p(0.24, 1.65), p(0.27, 2.05), p(0.34, 2.24), p(0.30, 2.27), p(0.001, 2.27)
+    ], 48)
+}
+
+/// A rum barrel / bucket profile, same lathe family.
+priv fn barrel_profile(r: f32, h: f32) -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe([
+        p(0.001, 0.0), p(r * 0.78, 0.0), p(r * 0.97, h * 0.28), p(r, h * 0.5)
+        p(r * 0.97, h * 0.72), p(r * 0.78, h), p(0.001, h)
+    ], 32)
+}
+
+priv fn recoil(t: f32) -> f32 {
+    if t < 6.0 { 0.0 } else {
+        let u = t - 6.0
+        0.30 * std.f32.exp(-4.5 * u) * (1.0 - std.f32.exp(-30.0 * u))
+    }
+}
+
+priv fn ball_pos(t: f32) -> bloodshot.V3 {
+    let loaded = muzzle().add(cannon_dir().mul(0.20))
+    if t < 3.833 {
+        // Haul: smootherstep along the deck (the preview adds 17f heave pulses).
+        let u = bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }, t / 3.833)
+        v(-2.2 + 3.15 * u, DECK_Y + BALL_R, 1.55)
+    } else if t < 4.667 {
+        let u = ui.clamp01((t - 3.833) / 0.834)
+        let start = v(0.95, DECK_Y + BALL_R, 1.55)
+        let mid = start.add(loaded.sub(start).mul(0.5)).add(v(0.0, 0.55, 0.0))
+        let a = start.lerp(mid, u)
+        let b = mid.lerp(loaded, u)
+        a.lerp(b, u)
+    } else if t < 6.0 {
+        loaded
+    } else if t < 7.933 {
+        let u = (t - 6.0) / 1.933
+        let ext = bucket_top().add(v(0.0, 0.18, 0.0))
+        let flat = loaded.lerp(ext, u)
+        v(flat.x, flat.y + 7.2 * u * (1.0 - u), flat.z)
+    } else {
+        let bob = 0.10 * std.f32.sin(t * 3.9) + 0.05 * std.f32.sin(t * 8.1 + 1.7)
+        bucket_top().add(v(0.0, 0.18 + bob, 0.0))
+    }
+}
+
+@derive(Copy)
+priv struct Settings { iron: f32, key_width: f32 }
+
+priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
+    let iron = params.float(bloodshot.FloatParam {
+        name: "iron", domain: .Look, initial: 0.45, min: 0.15, max: 0.85
+        help: "Cannon iron roughness (lower = harder gleam)"
+    })?
+    let width = params.float(bloodshot.FloatParam {
+        name: "key_width", domain: .Look, initial: 3.0, min: 0.5, max: 8.0
+        help: "Width of the warm key in scene units, at fixed flux"
+    })?
+    Settings { iron: iron.to_f32(), key_width: width.to_f32() }
+}
+
+@derive(Copy)
+pub struct Deck {
+    priv settings: Settings
+    priv barrel: bloodshot.MeshId
+    priv ball: bloodshot.MeshId
+    priv deck: bloodshot.MeshId
+    priv hull: bloodshot.MeshId
+    priv mast: bloodshot.MeshId
+    priv yard: bloodshot.MeshId
+    priv sail: bloodshot.MeshId
+    priv sea: bloodshot.MeshId
+    priv wheel: bloodshot.MeshId
+    priv carriage: bloodshot.MeshId
+    priv rum: bloodshot.MeshId
+    priv bucket: bloodshot.MeshId
+    priv bucket_water: bloodshot.MeshId
+    priv crate: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+    priv w_heavy: f32
+    priv w_loaded: f32
+    priv w_ready: f32
+    priv w_fire: f32
+    priv w_bullseye: f32
+}
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    // Bells keyed like the preview: hook push-in, fire wide, reveal pitch-down to the boat.
+    let keys_eye = [v(-1.9, 4.35, 7.4), v(-0.1, 4.30, 6.8), v(1.1, 4.40, 7.4), v(1.7, 4.60, 9.2), v(1.3, 5.60, 10.0), v(0.6, 6.40, 10.8)]
+    let keys_look = [v(-2.3, 3.75, 0.8), v(-0.2, 3.80, 1.0), v(1.1, 3.85, 1.3), v(1.55, 3.80, 2.0), v(2.2, 2.90, 3.6), v(1.8, 2.35, 3.1)]
+    let span = 10000.0 / 5.0
+    let raw = (t * 1000.0 / span).floor()
+    let seg = if raw > 4.0 { 4.0 } else { raw }
+    let i = seg.to_usize()
+    let u0 = ui.clamp01((t * 1000.0 - seg * span) / span)
+    let u = u0 * u0 * u0 * (u0 * (u0 * 6.0 - 15.0) + 10.0)
+    let eye = keys_eye[i].lerp(keys_eye[i + 1], u)
+    let aim = keys_look[i].lerp(keys_look[i + 1], u)
+    let dist = aim.sub(eye).length()
+    bloodshot.Camera3D.photograph(eye, aim, dist, 0.024, 0.027, 8.0)
+}
+
+priv fn caption(t: f32) -> (str, f32) {
+    if t < 3.13 { ("HEAVY…", 1.0) }
+    else if t < 5.0 { ("LOADED.", 1.0) }
+    else if t < 5.93 { ("READY…", 1.0) }
+    else if t < 6.87 { ("FIRE!", 1.0) }
+    else if t >= 7.933 { ("BULLSEYE.", 1.0) }
+    else { ("", 0.0) }
+}
+
+impl bloodshot.Painter for Deck {
+    fn draw(r: Deck, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        v.stack("shot", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let open = camera(t)
+            let close = camera(t + stage.shutter_s)
+            let mut s = stage.scene3d
+            s.begin_shutter(open, close, bloodshot.Trace3D {
+                spp: 48u32, bounces: 6u32, sample_key: .Some(191u64)
+                denoise_passes: 3u32, coverage_filter: 0.62
+                environment: v(0.10, 0.08, 0.06), exposure: 1.15
+            })
+            let iron = bloodshot.Material3D {
+                albedo: v(0.16, 0.16, 0.20), metallic: 0.85, roughness: r.settings.iron
+            }
+            let wood = bloodshot.Material3D { albedo: v(0.50, 0.35, 0.20), roughness: 0.82 }
+            let deck_mat = bloodshot.Material3D { albedo: v(0.62, 0.44, 0.26), roughness: 0.85 }
+            // deck, hull front, sea disc
+            s.instance(r.deck, bloodshot.Transform3D.at(v(0.0, DECK_Y - 0.09, 0.0)), deck_mat)
+            s.instance(r.hull, bloodshot.Transform3D.at(v(0.0, 1.95, 2.72)), wood)
+            s.instance(r.sea, bloodshot.Transform3D.at(v(0.0, 0.0, 4.0)),
+                bloodshot.Material3D { albedo: v(0.10, 0.34, 0.38), roughness: 0.32 })
+            // mast, yard, sail (panel, faces the hook camera)
+            s.instance(r.mast, bloodshot.Transform3D.at(v(-4.3, DECK_Y + 3.8, -1.3)), wood)
+            s.instance(r.yard, bloodshot.Transform3D.align_y(v(-4.3, DECK_Y + 5.9, -1.3), v(1.0, 0.0, 0.0)), wood)
+            let sail_xf = bloodshot.Transform3D.at(v(-4.3, DECK_Y + 3.97, -1.26))
+            s.instance(r.sail, bloodshot.Transform3D.scaled(sail_xf, 3.4, 3.75, 1.0),
+                bloodshot.Material3D { albedo: v(0.92, 0.85, 0.70), roughness: 0.9 })
+            // cannon: recoiling group (barrel aligned to axis, carriage + wheels share the offset)
+            let rec = cannon_dir().mul(-recoil(t))
+            let org = cannon_base().add(v(0.0, 1.14, 0.0)).sub(cannon_dir().mul(0.55)).add(rec)
+            s.instance(r.barrel, bloodshot.Transform3D.align_y(org, cannon_dir()), iron)
+            let side = v(-0.866, 0.0, 0.5)
+            let car_xf = bloodshot.Transform3D.at(cannon_base().add(rec).add(v(0.0, 0.62, 0.0))).yaw(-1.047)
+            s.instance(r.carriage, car_xf, wood)
+            for sgn in [-1.0, 1.0] {
+                let wc = cannon_base().add(rec).add(side.mul(0.46 * sgn)).add(v(0.0, 0.42, 0.0))
+                s.instance(r.wheel, bloodshot.Transform3D.align_y(wc, side), wood)
+            }
+            // ball pile (one mesh, copied — the salted-cows lesson) + hero ball on its arc
+            let ball_mat = bloodshot.Material3D { albedo: v(0.08, 0.08, 0.10), metallic: 0.6, roughness: 0.45 }
+            for bc in [v(0.55, DECK_Y + 0.30, -1.55), v(1.15, DECK_Y + 0.30, -1.55), v(0.85, DECK_Y + 0.30, -1.55), v(0.85, DECK_Y + 0.78, -1.55)] {
+                let xf = bloodshot.Transform3D.scaled(bloodshot.Transform3D.at(bc), 0.81, 0.81, 0.81)
+                s.instance(r.ball, xf, ball_mat)
+            }
+            let b_open = bloodshot.Transform3D.at(ball_pos(t))
+            let b_close = bloodshot.Transform3D.at(ball_pos(t + stage.shutter_s))
+            s.moving_instance_trs(r.ball, b_open, b_close, ball_mat)
+            // rum barrels, crates, boat + bucket under the arc
+            s.instance(r.rum, bloodshot.Transform3D.at(v(-3.5, DECK_Y, 1.55)), wood)
+            s.instance(r.rum, bloodshot.Transform3D.at(v(4.6, DECK_Y, -1.7)), wood)
+            s.instance(r.crate, bloodshot.Transform3D.at(v(-5.6, DECK_Y + 0.45, -0.6)).yaw(0.3), wood)
+            let bob = 0.10 * std.f32.sin(t * 3.9) + 0.05 * std.f32.sin(t * 8.1 + 1.7)
+            let boat_xf = bloodshot.Transform3D.at(v(2.6, 0.55 + bob, 5.85)).yaw(-0.42)
+            s.instance(r.bucket, boat_xf, wood)
+            s.instance(r.bucket_water, bloodshot.Transform3D.at(bucket_top().add(v(0.0, bob * 0.4, 0.0))),
+                bloodshot.Material3D { albedo: v(0.16, 0.10, 0.07), roughness: 0.25 })
+            // 3-point light: warm key, cool fill, rim — painted golden hour, violet shade from the grade
+            let up = v(0.0, 1.0, 0.0)
+            let aim = v(1.0, 3.6, 1.2)
+            s.area_light(r.card, v(-3.6, 6.6, 4.6), aim, up, r.settings.key_width, 4.2, v(168.0, 142.0, 104.0))
+            s.area_light(r.card, v(3.8, 4.6, -1.2), aim, up, 2.2, 3.4, v(84.0, 100.0, 132.0))
+            s.area_light(r.card, v(0.5, 5.4, -3.8), aim, up, 1.6, 3.0, v(120.0, 108.0, 96.0))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.03, bloom_threshold: 1.45, bloom_intensity: 0.05
+                bloom_radius_px: 18.0, vignette: 0.16
+            })
+            // caption word-cards (land on the word, like the preview)
+            let (txt, _) = caption(t)
+            if txt.len > 0 {
+                let w = if txt == "HEAVY…" { r.w_heavy } else if txt == "LOADED." { r.w_loaded }
+                    else if txt == "READY…" { r.w_ready } else if txt == "FIRE!" { r.w_fire } else { r.w_bullseye }
+                let ink = ui.Color.srgb(255u8, 250u8, 240u8, 1.0)
+                let spec = bloodshot.TextSpec {
+                    x: stage.canvas.w * 0.5 - w * 0.5, y: stage.canvas.h * 0.74
+                    size_pt: 40.0, face: ui.FACE_MEDIUM, ink
+                }
+                bloodshot.draw_text(mut v, mut stage, "cap", txt, spec)
+            }
+        }
+    }
+}
+
+priv fn film(settings: Settings) -> bloodshot.Scene<Deck> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let deck = Deck {
+        settings
+        barrel: g.add(cannon_barrel()), ball: g.add(bloodshot.Mesh3D.sphere(BALL_R, 3))
+        deck: g.add(bloodshot.Mesh3D.slab(v(15.0, 0.18, 5.6), 0.02))
+        hull: g.add(bloodshot.Mesh3D.slab(v(15.0, 1.9, 0.3), 0.03))
+        mast: g.add(bloodshot.Mesh3D.cylinder(0.15, 7.6, 12, true))
+        yard: g.add(bloodshot.Mesh3D.cylinder(0.07, 3.6, 8, true))
+        sail: g.add(bloodshot.Mesh3D.panel())
+        sea: g.add(bloodshot.Mesh3D.disc(30.0, 28))
+        wheel: g.add(bloodshot.Mesh3D.cylinder(0.42, 0.18, 18, true))
+        carriage: g.add(bloodshot.Mesh3D.slab(v(1.5, 0.34, 0.72), 0.03))
+        rum: g.add(barrel_profile(0.42, 0.95))
+        bucket: g.add(bloodshot.Mesh3D.slab(v(2.5, 0.72, 1.05), 0.10))
+        bucket_water: g.add(bloodshot.Mesh3D.disc(0.30, 18))
+        crate: g.add(bloodshot.Mesh3D.slab(v(0.9, 0.9, 0.9), 0.03))
+        card: g.add(bloodshot.Mesh3D.panel())
+        w_heavy: bloodshot.exact_advance("HEAVY…", 40.0, ui.FACE_MEDIUM)
+        w_loaded: bloodshot.exact_advance("LOADED.", 40.0, ui.FACE_MEDIUM)
+        w_ready: bloodshot.exact_advance("READY…", 40.0, ui.FACE_MEDIUM)
+        w_fire: bloodshot.exact_advance("FIRE!", 40.0, ui.FACE_MEDIUM)
+        w_bullseye: bloodshot.exact_advance("BULLSEYE.", 40.0, ui.FACE_MEDIUM)
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Heave")
+    seq.seek(bloodshot.ms(3833)); let _ = seq.beat("Muzzle")
+    seq.seek(bloodshot.ms(4667)); let _ = seq.beat("Loaded")
+    seq.seek(clock().beat_ns(12)); let _ = seq.beat("Fire")
+    seq.seek(bloodshot.ms(LAND_MS)); let _ = seq.beat("Bucket")
+    seq.seek(bloodshot.ms(DUR_MS))
+    let track = audio.sfx.Track.new(bloodshot.ms(DUR_MS), 48000u32)
+    let riff: [f32] = [440.0, 523.25, 659.25, 523.25, 440.0, 392.0, 440.0, 523.25, 440.0, 523.25, 659.25, 783.99, 659.25, 523.25, 440.0, 392.0]
+    for beat in 0..20 {
+        track.add_harmonic_tick(beat.to_f32() * 0.5, riff[beat % 16], 0.10, -20.0)
+        track.add_harmonic_tick(beat.to_f32() * 0.5, 110.0, 0.14, -22.0)
+    }
+    track.add_anticipation_riser(5.5, 0.28, -24.0)
+    track.add_harmonic_tick(6.0, 55.0, 0.85, -6.0)
+    track.add_harmonic_tick(7.933, 440.0, 0.30, -12.0)
+    let wav = "target/one_cannonball.wav"
+    bloodshot.write_wav_i16(wav, track.master_clean(-21.5, -2.5))?
+    bloodshot.Scene<Deck> {
+        title: "One Cannonball Too Many", duration_ns: bloodshot.ms(DUR_MS), rig: move deck, geometry: move g
+        spec: bloodshot.CanvasSpec {
+            width_px: bloodshot.EvenPx(1080u32), height_px: bloodshot.EvenPx(1920u32), fps: bloodshot.Fps(30u32)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        tl: seq.compile_timeline()?, audio: [bloodshot.AudioClip.single(wav)], auto_glide: true
+    }
+}
+
+priv fn default_settings() -> Settings { Settings { iron: 0.45, key_width: 3.0 } }
+priv fn is_default(s: Settings) -> bool {
+    let d = default_settings()
+    s.iron == d.iron && s.key_width == d.key_width
+}
+pub fn one_cannonball_scene() -> bloodshot.Scene<Deck> fails { bloodshot.Error } {
+    film(default_settings())?
+}
+priv fn bind_controls(mut p: bloodshot.FilmParams) -> Result<Settings, bloodshot.Error> {
+    try { .Ok(controls(mut p)?) } catch { e => .Err(e) }
+}
+priv fn build_film(s: Settings) -> Result<bloodshot.Scene<Deck>, bloodshot.Error> {
+    try { .Ok(if is_default(s) { one_cannonball_scene()? } else { film(s)? }) } catch { e => .Err(e) }
+}
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    bloodshot.run_parametric_cli(args, bind_controls, build_film)
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } { run(std.os.args()) }
+}
